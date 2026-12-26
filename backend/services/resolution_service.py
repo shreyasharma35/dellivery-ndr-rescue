@@ -35,6 +35,37 @@ except ZoneInfoNotFoundError:
 _PINCODE_RE = re.compile(r"^\d{6}$")
 _SUPPORTED_SLOTS = frozenset({"morning", "afternoon", "evening"})
 
+_MONTH_NAMES = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+_WEEKDAY_NAMES = {
+    "monday": 0, "mon": 0,
+    "tuesday": 1, "tue": 1, "tues": 1,
+    "wednesday": 2, "wed": 2,
+    "thursday": 3, "thu": 3, "thur": 3, "thurs": 3,
+    "friday": 4, "fri": 4,
+    "saturday": 5, "sat": 5,
+    "sunday": 6, "sun": 6,
+}
+_DMY_SLASH_RE = re.compile(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b")
+_DAY_MONTH_RE = re.compile(
+    r"\b(\d{1,2})(?:st|nd|rd|th)?\s+([a-zA-Z]+)(?:,?\s+(\d{4}))?\b"
+)
+_MONTH_DAY_RE = re.compile(
+    r"\b([a-zA-Z]+)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\b"
+)
+
 _WRITE_ACTIONS = frozenset(
     {
         "schedule_reattempt",
@@ -86,20 +117,109 @@ def build_idempotency_key(
     return f"ndr-{conversation_id}-{action_type}-{digest}"
 
 
-def validate_reattempt_date(date_str: str | None, *, today: date | None = None) -> tuple[str | None, str | None]:
-    """Validate YYYY-MM-DD delivery date in IST (today through today+3, no Sundays)."""
+def parse_natural_date(date_str: str | None, *, today: date | None = None) -> date | None:
+    """Parse ISO or natural-language dates into a `date` using Asia/Kolkata (IST)."""
     if not date_str or not date_str.strip():
-        return None, "Please share a preferred delivery date (YYYY-MM-DD)."
+        return None
+
     ref_today = today or datetime.now(IST).date()
+    raw = date_str.strip()
+
+    # 1. Exact ISO YYYY-MM-DD
     try:
-        parsed = date.fromisoformat(date_str.strip())
+        return date.fromisoformat(raw)
     except ValueError:
-        return None, "Delivery date must be in YYYY-MM-DD format."
+        pass
+
+    lowered = re.sub(r"\s+", " ", raw.lower())
+
+    # 2. Relative keywords (check "day after tomorrow" before "tomorrow")
+    if "day after tomorrow" in lowered or "parso" in lowered:
+        return ref_today + timedelta(days=2)
+    if "tomorrow" in lowered or re.search(r"\bkal\b", lowered):
+        return ref_today + timedelta(days=1)
+    if "today" in lowered or re.search(r"\baaj\b", lowered):
+        return ref_today
+
+    # 3. DD/MM/YYYY or DD-MM-YYYY
+    m_dmy = _DMY_SLASH_RE.search(raw)
+    if m_dmy:
+        day_i, month_i, year_i = int(m_dmy.group(1)), int(m_dmy.group(2)), int(m_dmy.group(3))
+        if year_i < 100:
+            year_i += 2000
+        try:
+            return date(year_i, month_i, day_i)
+        except ValueError:
+            pass
+
+    # 4. "Monday, 28 December 2026" or "28 Dec 2026" or "28 Dec"
+    m_dm = _DAY_MONTH_RE.search(raw)
+    if m_dm:
+        month_num = _MONTH_NAMES.get(m_dm.group(2).lower())
+        if month_num:
+            day_i = int(m_dm.group(1))
+            year_i = int(m_dm.group(3)) if m_dm.group(3) else ref_today.year
+            try:
+                return date(year_i, month_num, day_i)
+            except ValueError:
+                pass
+
+    # 5. "December 28, 2026" or "Dec 28"
+    m_md = _MONTH_DAY_RE.search(raw)
+    if m_md:
+        month_num = _MONTH_NAMES.get(m_md.group(1).lower())
+        if month_num:
+            day_i = int(m_md.group(2))
+            year_i = int(m_md.group(3)) if m_md.group(3) else ref_today.year
+            try:
+                return date(year_i, month_num, day_i)
+            except ValueError:
+                pass
+
+    # 6. Weekday name alone (e.g. "Monday") -> next occurrence within 0..6 days
+    for name, wd in _WEEKDAY_NAMES.items():
+        if re.search(rf"\b{name}\b", lowered):
+            delta = (wd - ref_today.weekday()) % 7
+            if delta == 0:
+                delta = 7
+            return ref_today + timedelta(days=delta)
+
+    return None
+
+
+def next_valid_delivery_date(from_date: date, *, today: date | None = None) -> date | None:
+    """Return the next non-Sunday date within [today, today + 3] starting after from_date."""
+    ref_today = today or datetime.now(IST).date()
+    max_date = ref_today + timedelta(days=3)
+    candidate = max(ref_today, from_date + timedelta(days=1))
+    while candidate <= max_date:
+        if candidate.weekday() != 6:
+            return candidate
+        candidate += timedelta(days=1)
+    return None
+
+
+def validate_reattempt_date(date_str: str | None, *, today: date | None = None) -> tuple[str | None, str | None]:
+    """Validate delivery date in IST (today through today+3, no Sundays).
+
+    Accepts YYYY-MM-DD as well as natural-language dates like 'tomorrow',
+    'day after tomorrow', 'Monday, 28 December 2026', and '28/12/2026'.
+    """
+    if not date_str or not date_str.strip():
+        return None, "Please share a preferred delivery date (for example, Monday, 28 December 2026 or YYYY-MM-DD)."
+    ref_today = today or datetime.now(IST).date()
+    parsed = parse_natural_date(date_str, today=ref_today)
+    if parsed is None:
+        return None, "I could not understand that delivery date. Please share a date within the next 3 days (for example, 28 December 2026 or 28/12/2026)."
     if parsed < ref_today:
-        return None, "Delivery date cannot be in the past."
+        return None, "Delivery date cannot be in the past. Please choose today or one of the next 3 days."
     if parsed > ref_today + timedelta(days=3):
         return None, "Delivery date must be between today and the next 3 days (IST)."
     if parsed.weekday() == 6:  # Sunday
+        alt = next_valid_delivery_date(parsed, today=ref_today)
+        if alt is not None:
+            alt_label = alt.strftime("%A, %d %B %Y")
+            return None, f"Sunday delivery is unavailable ({parsed.isoformat()}). Would {alt_label} work instead?"
         return None, "Deliveries cannot be scheduled on Sundays. Please choose Monday to Saturday."
     return parsed.isoformat(), None
 
@@ -204,22 +324,15 @@ async def execute_resolution_action(
         )
 
     # Require explicit customer confirmation for sensitive actions (except STOP/opt_out)
-    if action != "opt_out" and decision.needs_confirmation and not decision.confirmed_by_customer:
-        return ResolutionResult(
-            action_type=action,
-            status="pending_confirmation",
-            executed=False,
-            tms_writeback_executed=False,
-            data_source="none",
-            is_sample_data=False,
-            message="Waiting for customer confirmation before executing TMS write.",
-        )
-
-    # 1. Validate action payload before any TMS call
+    # BUT validate reattempt date/slot FIRST so Sunday or invalid dates are caught immediately
+    # instead of asking the customer to confirm an invalid date!
     payload: dict[str, Any] = {}
     if action == "schedule_reattempt":
         valid_date, err = validate_reattempt_date(decision.extracted_date, today=today)
         if err or not valid_date:
+            ref_today = today or datetime.now(IST).date()
+            parsed_bad = parse_natural_date(decision.extracted_date, today=ref_today)
+            alt_date = next_valid_delivery_date(parsed_bad, today=ref_today) if parsed_bad and parsed_bad.weekday() == 6 else None
             return ResolutionResult(
                 action_type=action,
                 status="validation_failed",
@@ -229,6 +342,10 @@ async def execute_resolution_action(
                 is_sample_data=False,
                 message=err or "Invalid reattempt date.",
                 customer_suffix=err,
+                details={
+                    "suggested_date": alt_date.isoformat() if alt_date else None,
+                    "suggested_slot": normalize_time_slot(decision.extracted_time_slot),
+                },
             )
         valid_slot, slot_err = validate_time_slot(decision.extracted_time_slot)
         if slot_err:
@@ -243,7 +360,24 @@ async def execute_resolution_action(
                 customer_suffix=slot_err,
             )
         payload = {"date": valid_date, "slot": valid_slot}
-    elif action == "update_address":
+
+    if action != "opt_out" and decision.needs_confirmation and not decision.confirmed_by_customer:
+        return ResolutionResult(
+            action_type=action,
+            status="pending_confirmation",
+            executed=False,
+            tms_writeback_executed=False,
+            data_source="none",
+            is_sample_data=False,
+            message="Waiting for customer confirmation before executing TMS write.",
+            details={
+                "pending_date": payload.get("date"),
+                "pending_slot": payload.get("slot"),
+            },
+        )
+
+    # 1. Validate remaining action payloads before any TMS call
+    if action == "update_address":
         pincode = (decision.extracted_pincode or current_pincode or "").strip()
         ok, err = validate_address_update(decision.extracted_address, pincode)
         if not ok:

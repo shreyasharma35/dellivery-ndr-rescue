@@ -1,8 +1,10 @@
 """NDR delivery recovery conversation agent powered by Gemini with safety guardrails."""
 
+from datetime import datetime, timedelta
 import json
 import logging
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import ValidationError
 
@@ -19,6 +21,12 @@ from schemas.agent import AgentDecision, SupportedLanguage
 from utils.privacy import mask_pii_in_text
 
 logger = logging.getLogger("dellivery-ndr-rescue.agent")
+
+try:
+    _IST = ZoneInfo("Asia/Kolkata")
+except ZoneInfoNotFoundError:
+    from datetime import timezone
+    _IST = timezone(timedelta(hours=5, minutes=30))
 
 SYSTEM_INSTRUCTION = """You are Dellivery's AI delivery recovery assistant helping customers resolve failed (NDR) deliveries.
 
@@ -39,8 +47,10 @@ STRICT SAFETY RULES:
 1. NEVER promise refunds, discounts, cashback, or unsupported services.
 2. NEVER invent shipment status updates or tracking events.
 3. NEVER claim that a TMS update has already been executed. Only say the request has been noted / pending confirmation or processing.
-4. For sensitive actions (schedule_reattempt, update_address, change_payment_mode, confirm_rto), set needs_confirmation=true unless the customer clearly confirmed it.
-5. Never ask for passwords, OTPs, card numbers, or unnecessary personal details.
+4. For sensitive actions (schedule_reattempt, update_address, change_payment_mode, confirm_rto), set needs_confirmation=true unless the customer clearly confirmed it. When the customer confirms a previously proposed date/slot (e.g. "yes", "yes sure", "ok", "haan"), set confirmed_by_customer=true, needs_confirmation=false, and carry forward the exact YYYY-MM-DD extracted_date and extracted_time_slot.
+5. Reattempt dates MUST be in YYYY-MM-DD format (IST), between today and today+3, and NEVER on Sunday. If the customer asks for Sunday (including if tomorrow is Sunday), explain that Sunday delivery is unavailable and suggest the next valid date from the allowed dates list.
+6. Allowed slots are ONLY "morning", "afternoon", "evening" (or null).
+7. Never ask for passwords, OTPs, card numbers, or unnecessary personal details.
 
 Return ONLY a valid JSON object matching this exact schema:
 {
@@ -114,7 +124,21 @@ class NDRConversationAgent:
         ]
         safe_message = mask_pii_in_text(customer_message)
 
+        now_ist = datetime.now(_IST).date()
+        allowed_dates = [
+            (now_ist + timedelta(days=i)).strftime("%Y-%m-%d (%A)")
+            for i in range(4)
+            if (now_ist + timedelta(days=i)).weekday() != 6
+        ]
+        calendar_context = {
+            "today_ist": now_ist.strftime("%Y-%m-%d (%A)"),
+            "tomorrow_ist": (now_ist + timedelta(days=1)).strftime("%Y-%m-%d (%A)"),
+            "allowed_reattempt_dates_ist": allowed_dates,
+        }
+
         user_prompt = (
+            "Current IST calendar context:\n"
+            f"{json.dumps(calendar_context, ensure_ascii=False)}\n\n"
             "Shipment context (PII masked):\n"
             f"{json.dumps(masked_context, ensure_ascii=False)}\n\n"
             "Recent conversation history:\n"

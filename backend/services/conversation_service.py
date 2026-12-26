@@ -29,7 +29,14 @@ from services.repository import (
     get_conversation_detail,
     get_shipment_by_awb,
 )
-from services.resolution_service import ResolutionResult, execute_resolution_action
+from services.resolution_service import (
+    IST,
+    ResolutionResult,
+    build_idempotency_key,
+    execute_resolution_action,
+    normalize_time_slot,
+    parse_natural_date,
+)
 from tms_client import TMSClient, TMSClientError
 from utils.privacy import mask_pii_in_text
 from utils.sample_tms_data import sample_get_shipment
@@ -320,6 +327,84 @@ async def handle_customer_message(
         history=history,
         preferred_language=_normalize_language(conversation.detected_language),
     )
+
+    # Carry forward pending/suggested reattempt date & slot when the customer confirms
+    # (e.g., "yes sure") without repeating the date in the same message.
+    if decision.action_type == "schedule_reattempt":
+        prior_actions = sorted(conversation.agent_actions, key=lambda a: (a.created_at, a.id))
+        last_reattempt = next(
+            (a for a in reversed(prior_actions) if a.action_type == "schedule_reattempt"),
+            None,
+        )
+        details = (last_reattempt.action_details or {}) if last_reattempt else {}
+
+        recovered_date = decision.extracted_date
+        if not recovered_date and (decision.confirmed_by_customer or not decision.needs_confirmation):
+            recovered_date = (
+                details.get("suggested_date")
+                or details.get("pending_date")
+                or details.get("extracted_date")
+            )
+            if not recovered_date:
+                # Fallback: check recent customer/agent messages for a natural date
+                for item in reversed(history[-4:]):
+                    parsed = parse_natural_date(item.get("text"))
+                    if parsed is not None:
+                        recovered_date = parsed.isoformat()
+                        break
+
+        recovered_slot = (
+            normalize_time_slot(decision.extracted_time_slot)
+            or details.get("suggested_slot")
+            or details.get("pending_slot")
+            or details.get("extracted_time_slot")
+        )
+
+        # Normalize natural date (e.g. "tomorrow", "Monday, 28 December 2026") to YYYY-MM-DD
+        parsed_iso = parse_natural_date(recovered_date)
+        normalized_date = parsed_iso.isoformat() if parsed_iso is not None else recovered_date
+
+        decision = decision.model_copy(
+            update={
+                "extracted_date": normalized_date,
+                "extracted_time_slot": recovered_slot,
+            }
+        )
+
+        # Duplicate confirmation protection: if identical reattempt already succeeded, skip duplicate writeback
+        if normalized_date and (decision.confirmed_by_customer or not decision.needs_confirmation):
+            candidate_key = build_idempotency_key(
+                conversation_id=conversation.id,
+                action_type="schedule_reattempt",
+                awb=shipment.awb,
+                payload={"date": normalized_date, "slot": recovered_slot},
+            )
+            already_done = any(
+                a.action_type == "schedule_reattempt"
+                and a.action_status in ("completed", "simulated_local_sample")
+                and (a.action_details or {}).get("idempotency_key") == candidate_key
+                for a in prior_actions
+            )
+            if already_done:
+                dup_resolution = ResolutionResult(
+                    action_type="schedule_reattempt",
+                    status="already_scheduled",
+                    executed=False,
+                    tms_writeback_executed=False,
+                    data_source=shipment.data_source,
+                    is_sample_data=shipment.data_source == "local_sample",
+                    idempotency_key=candidate_key,
+                    message=f"Reattempt for {normalized_date} is already scheduled.",
+                )
+                await add_message(
+                    session,
+                    conversation_id=conversation.id,
+                    sender_type="agent",
+                    message_text=f"Your delivery reattempt for {normalized_date} is already scheduled.",
+                    language=decision.detected_language,
+                )
+                await session.commit()
+                return conversation, decision, dup_resolution
 
     await add_timeline_event(
         session,

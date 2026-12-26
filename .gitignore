@@ -19,3 +19,4 @@ frontend/.vite/
 # OS / Editor
 .DS_Store
 Thumbs.db
+.neon
