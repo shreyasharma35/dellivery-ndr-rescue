@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import AsyncGenerator
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import HTTPException
 from sqlalchemy import text
@@ -27,13 +28,37 @@ _session_factory: async_sessionmaker[AsyncSession] | None = None
 
 
 def _normalize_async_url(url: str) -> str:
-    """Ensure postgresql:// URLs use the asyncpg driver automatically."""
+    """Ensure postgresql:// URLs use asyncpg and convert Neon SSL params safely."""
     cleaned = url.strip()
     if cleaned.startswith("postgres://"):
-        return "postgresql+asyncpg://" + cleaned[len("postgres://") :]
-    if cleaned.startswith("postgresql://"):
-        return "postgresql+asyncpg://" + cleaned[len("postgresql://") :]
-    return cleaned
+        cleaned = "postgresql+asyncpg://" + cleaned[len("postgres://") :]
+    elif cleaned.startswith("postgresql://"):
+        cleaned = "postgresql+asyncpg://" + cleaned[len("postgresql://") :]
+
+    parts = urlsplit(cleaned)
+    if not parts.query:
+        return cleaned
+
+    filtered_params: list[tuple[str, str]] = []
+    sslmode_val: str | None = None
+    has_ssl = False
+
+    for key, value in parse_qsl(parts.query, keep_blank_values=True):
+        key_lower = key.lower()
+        if key_lower == "channel_binding":
+            continue
+        if key_lower == "sslmode":
+            sslmode_val = value
+            continue
+        if key_lower == "ssl":
+            has_ssl = True
+        filtered_params.append((key, value))
+
+    if sslmode_val and not has_ssl:
+        filtered_params.append(("ssl", sslmode_val))
+
+    new_query = urlencode(filtered_params)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
 
 
 def get_engine() -> AsyncEngine | None:
