@@ -381,3 +381,20 @@ With the backend virtual environment active in `backend/`:
 ## 17. Project Status
 
 Dellivery NDR Rescue is a **local-ready full-stack MVP** built for delivery recovery operations and technical evaluation. All core backend, database, AI conversation, human takeover, analytics, and frontend dashboard features are implemented and verified locally, with live external TMS authentication awaiting upstream sandbox availability.
+
+## Test Access
+
+- **Application URL:** https://dellivery-ndr-rescue-two-lime.vercel.app
+- **Login required:** No. The demo application is publicly accessible.
+- **Demo AWB:** `SAMPLE-AWB-1001`
+- **Demo data:** Clearly labelled local sample data.
+- **Note:** Actions performed in Local Sample Mode are simulated and are not sent to a live courier TMS.
+
+## AI Usage Log
+
+- **Gemini AI:** Integrated using `gemini-3.5-flash-lite` to understand customer messages, identify delivery-resolution intents, and generate structured responses.
+- **Multilingual interaction:** Supports English, Hindi, Hinglish, and Tamil customer conversations.
+- **Structured decision processing:** AI outputs are validated by backend logic before any resolution action is executed.
+- **Date and time handling:** Backend logic parses natural-language delivery requests, validates eligible dates and time slots, and handles customer confirmations.
+- **Safety and reliability:** Implemented validation, opt-out handling, PII masking, duplicate-action protection, and human takeover.
+- **Development assistance:** AI coding tools were used during development and debugging; implementation, integration, testing, and deployment were reviewed as part of the project workflow.
